@@ -1,0 +1,48 @@
+name: Monitor Expensify Help Wanted Issues
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: github-issue-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out monitoring repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check matching GitHub issues and notify Discord
+        run: npm run monitor
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GITHUB_OWNER: Expensify
+          GITHUB_REPO: App
+          GITHUB_LABEL: Help Wanted
+
+      - name: Save monitoring state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/seen-issues.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update monitored issue state"
+            git push
+          else
+            echo "No state changes to save."
+          fi
