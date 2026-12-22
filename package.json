@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "GitHub Actions Discord notifications for new issues and Help Wanted labels",
+  "description": "Poll public Expensify issues and send Discord notifications",
   "scripts": {
     "monitor": "node src/monitor.js"
   },

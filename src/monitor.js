@@ -1,10 +1,14 @@
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 
+const OWNER = process.env.GITHUB_OWNER || "Expensify";
+const REPO = process.env.GITHUB_REPO || "App";
+const HELP_WANTED_LABEL = (process.env.GITHUB_LABEL || "Help Wanted").trim();
 const DISCORD_WEBHOOK_URL =
   process.env.DISCORD_WEBHOOK_URL || process.env.DISCORD_WEBHOOK;
-const HELP_WANTED_LABEL = (process.env.GITHUB_LABEL || "help wanted").trim();
-const EVENT_PATH = process.env.GITHUB_EVENT_PATH;
-const EVENT_NAME = process.env.GITHUB_EVENT_NAME || "issues";
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
+const STATE_FILE = fileURLToPath(new URL("../data/seen-issues.json", import.meta.url));
 
 if (!DISCORD_WEBHOOK_URL) {
   throw new Error(
@@ -12,8 +16,14 @@ if (!DISCORD_WEBHOOK_URL) {
   );
 }
 
-if (!EVENT_PATH) {
-  throw new Error("Missing GITHUB_EVENT_PATH. This script runs from GitHub Actions.");
+const headers = {
+  Accept: "application/vnd.github+json",
+  "X-GitHub-Api-Version": "2022-11-28",
+  "User-Agent": "github-issue-monitor"
+};
+
+if (GITHUB_TOKEN) {
+  headers.Authorization = `Bearer ${GITHUB_TOKEN}`;
 }
 
 function normalizeLabel(name) {
@@ -44,6 +54,44 @@ function formatLabels(issue) {
   return names.length ? names.join(", ") : "None";
 }
 
+function getNextPageUrl(linkHeader) {
+  const nextMatch = String(linkHeader || "").match(/<([^>]+)>;\s*rel="next"/);
+  return nextMatch ? nextMatch[1] : null;
+}
+
+async function githubGetAll(url) {
+  const items = [];
+  let nextUrl = url;
+
+  while (nextUrl) {
+    const response = await fetch(nextUrl, { headers });
+
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(`GitHub API error ${response.status}: ${body}`);
+    }
+
+    const page = await response.json();
+    items.push(...page);
+    nextUrl = getNextPageUrl(response.headers.get("link"));
+  }
+
+  return items;
+}
+
+async function getOpenIssues() {
+  const endpoint = new URL(`https://api.github.com/repos/${OWNER}/${REPO}/issues`);
+  endpoint.search = new URLSearchParams({
+    state: "open",
+    per_page: "100",
+    sort: "created",
+    direction: "desc"
+  }).toString();
+
+  const items = await githubGetAll(endpoint.toString());
+  return items.filter((item) => !item.pull_request);
+}
+
 async function sendDiscordNotification({ title, issue, footer, color }) {
   const description = truncate(
     (issue.body || "No issue description provided.").replace(/\r\n/g, "\n"),
@@ -59,11 +107,7 @@ async function sendDiscordNotification({ title, issue, footer, color }) {
         description,
         color,
         fields: [
-          {
-            name: "Repository",
-            value: process.env.GITHUB_REPOSITORY || "Unknown",
-            inline: true
-          },
+          { name: "Repository", value: `${OWNER}/${REPO}`, inline: true },
           { name: "Issue", value: `#${issue.number}`, inline: true },
           {
             name: "Author",
@@ -102,28 +146,73 @@ async function sendDiscordNotification({ title, issue, footer, color }) {
   }
 }
 
-function wasLabeledAtCreation(issue) {
-  const createdAt = Date.parse(issue.created_at || "");
-  if (Number.isNaN(createdAt)) return false;
-  return Date.now() - createdAt < 15000;
+async function readState() {
+  try {
+    return JSON.parse(await readFile(STATE_FILE, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function hasCurrentStateShape(state) {
+  return Boolean(
+    state &&
+      Array.isArray(state.openIssueIds) &&
+      Array.isArray(state.helpWantedIssueIds)
+  );
+}
+
+async function writeState({ openIssueIds, helpWantedIssueIds }) {
+  await mkdir(dirname(STATE_FILE), { recursive: true });
+  await writeFile(
+    STATE_FILE,
+    `${JSON.stringify(
+      {
+        openIssueIds,
+        helpWantedIssueIds,
+        updatedAt: new Date().toISOString()
+      },
+      null,
+      2
+    )}\n`
+  );
 }
 
 async function main() {
-  const event = JSON.parse(await readFile(EVENT_PATH, "utf8"));
-  const action = event.action;
-  const issue = event.issue;
+  console.log(`Polling public issues from ${OWNER}/${REPO}...`);
 
-  if (EVENT_NAME !== "issues" || !issue) {
-    console.log("No issue payload found. Nothing to notify.");
+  const issues = await getOpenIssues();
+  const helpWantedIssues = issues.filter(issueHasHelpWanted);
+  const openIssueIds = issues.map((issue) => issue.id);
+  const helpWantedIssueIds = helpWantedIssues.map((issue) => issue.id);
+  const previousState = await readState();
+
+  console.log(
+    `Found ${issues.length} open issue(s); ${helpWantedIssues.length} labelled "${HELP_WANTED_LABEL}".`
+  );
+
+  if (!hasCurrentStateShape(previousState)) {
+    await writeState({ openIssueIds, helpWantedIssueIds });
+    console.log(
+      "First run: saved the current Expensify issue baseline. No notifications sent."
+    );
     return;
   }
 
-  if (issue.pull_request) {
-    console.log("Skipping pull request event.");
-    return;
-  }
+  const previousOpenIds = new Set(previousState.openIssueIds);
+  const previousHelpWantedIds = new Set(previousState.helpWantedIssueIds);
+  const newIssues = issues.filter((issue) => !previousOpenIds.has(issue.id));
+  const newlyHelpWanted = helpWantedIssues.filter(
+    (issue) => !previousHelpWantedIds.has(issue.id)
+  );
+  const newIssueIds = new Set(newIssues.map((issue) => issue.id));
 
-  if (action === "opened") {
+  console.log(
+    `${newIssues.length} new issue(s); ${newlyHelpWanted.length} newly labelled "${HELP_WANTED_LABEL}".`
+  );
+
+  for (const issue of newIssues) {
     const helpWanted = issueHasHelpWanted(issue);
     await sendDiscordNotification({
       title: helpWanted
@@ -136,24 +225,10 @@ async function main() {
       color: helpWanted ? 15105570 : 5763719
     });
     console.log(`Notified Discord about new issue #${issue.number}.`);
-    return;
   }
 
-  if (action === "labeled") {
-    const assignedLabel = event.label?.name;
-    if (!isHelpWantedLabel(assignedLabel)) {
-      console.log(`Label "${assignedLabel}" is not Help Wanted. Skipping.`);
-      return;
-    }
-
-    // GitHub also emits `labeled` when Help Wanted is applied during issue creation.
-    // The `opened` notification already covers that case.
-    if (wasLabeledAtCreation(issue)) {
-      console.log(
-        `Help Wanted was assigned while opening #${issue.number}. Opened notification already sent.`
-      );
-      return;
-    }
+  for (const issue of newlyHelpWanted) {
+    if (newIssueIds.has(issue.id)) continue;
 
     await sendDiscordNotification({
       title: `Help Wanted: ${issue.title}`,
@@ -162,10 +237,10 @@ async function main() {
       color: 15105570
     });
     console.log(`Notified Discord that Help Wanted was assigned to #${issue.number}.`);
-    return;
   }
 
-  console.log(`Ignoring issues action "${action}".`);
+  await writeState({ openIssueIds, helpWantedIssueIds });
+  console.log("Monitoring state updated successfully.");
 }
 
 main().catch((error) => {
