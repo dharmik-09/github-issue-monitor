@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Poll public Expensify issues and send Discord notifications",
+  "description": "Poll public Expensify Help Wanted issues and send high-priority Discord notifications",
   "scripts": {
     "monitor": "node src/monitor.js"
   },

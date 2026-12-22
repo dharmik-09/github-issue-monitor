@@ -79,49 +79,21 @@ async function githubGetAll(url) {
   return items;
 }
 
-async function getOpenIssues() {
+async function getHelpWantedIssues() {
   const endpoint = new URL(`https://api.github.com/repos/${OWNER}/${REPO}/issues`);
   endpoint.search = new URLSearchParams({
     state: "open",
+    labels: HELP_WANTED_LABEL,
     per_page: "100",
-    sort: "created",
+    sort: "updated",
     direction: "desc"
   }).toString();
 
   const items = await githubGetAll(endpoint.toString());
-  return items.filter((item) => !item.pull_request);
+  return items.filter((item) => !item.pull_request && issueHasHelpWanted(item));
 }
 
-async function sendDiscordNotification({ title, issue, footer, color }) {
-  const description = truncate(
-    (issue.body || "No issue description provided.").replace(/\r\n/g, "\n"),
-    700
-  );
-
-  const payload = {
-    username: "GitHub Issue Monitor",
-    embeds: [
-      {
-        title: truncate(title, 256),
-        url: issue.html_url,
-        description,
-        color,
-        fields: [
-          { name: "Repository", value: `${OWNER}/${REPO}`, inline: true },
-          { name: "Issue", value: `#${issue.number}`, inline: true },
-          {
-            name: "Author",
-            value: issue.user?.login || "Unknown",
-            inline: true
-          },
-          { name: "Labels", value: truncate(formatLabels(issue), 1024), inline: false }
-        ],
-        footer: { text: footer },
-        timestamp: issue.updated_at || issue.created_at
-      }
-    ]
-  };
-
+async function postDiscordPayload(payload) {
   for (let attempt = 1; attempt <= 4; attempt++) {
     const response = await fetch(DISCORD_WEBHOOK_URL, {
       method: "POST",
@@ -129,7 +101,7 @@ async function sendDiscordNotification({ title, issue, footer, color }) {
       body: JSON.stringify(payload)
     });
 
-    if (response.ok || response.status === 204) return;
+    if (response.ok || response.status === 204) return response.status;
 
     if (response.status === 429 || response.status >= 500) {
       const retryAfter = Number(response.headers.get("retry-after") || 2);
@@ -142,7 +114,57 @@ async function sendDiscordNotification({ title, issue, footer, color }) {
     }
 
     const body = await response.text();
-    throw new Error(`Discord webhook error ${response.status}: ${body}`);
+    const error = new Error(`Discord webhook error ${response.status}: ${body}`);
+    error.status = response.status;
+    throw error;
+  }
+}
+
+async function sendHighPriorityHelpWantedNotification(issue) {
+  const description = truncate(
+    (issue.body || "No issue description provided.").replace(/\r\n/g, "\n"),
+    700
+  );
+
+  const embedPayload = {
+    username: "GitHub Issue Monitor",
+    embeds: [
+      {
+        title: truncate(`HIGH PRIORITY: ${issue.title}`, 256),
+        url: issue.html_url,
+        description,
+        color: 15158332,
+        fields: [
+          { name: "Priority", value: "High", inline: true },
+          { name: "Repository", value: `${OWNER}/${REPO}`, inline: true },
+          { name: "Issue", value: `#${issue.number}`, inline: true },
+          {
+            name: "Author",
+            value: issue.user?.login || "Unknown",
+            inline: true
+          },
+          { name: "Label", value: HELP_WANTED_LABEL, inline: true },
+          { name: "Labels", value: truncate(formatLabels(issue), 1024), inline: false }
+        ],
+        footer: { text: "Help Wanted label assigned" },
+        timestamp: issue.updated_at || issue.created_at
+      }
+    ]
+  };
+
+  try {
+    await postDiscordPayload({
+      ...embedPayload,
+      content: "@here **HIGH PRIORITY:** a GitHub issue was labelled Help Wanted.",
+      allowed_mentions: { parse: ["everyone"] }
+    });
+  } catch (error) {
+    // Some Discord webhooks cannot mention @here. Still send the high-priority embed.
+    if (error.status !== 400) throw error;
+    await postDiscordPayload({
+      ...embedPayload,
+      content: "**HIGH PRIORITY:** a GitHub issue was labelled Help Wanted."
+    });
   }
 }
 
@@ -155,21 +177,16 @@ async function readState() {
   }
 }
 
-function hasCurrentStateShape(state) {
-  return Boolean(
-    state &&
-      Array.isArray(state.openIssueIds) &&
-      Array.isArray(state.helpWantedIssueIds)
-  );
+function hasHelpWantedState(state) {
+  return Boolean(state && Array.isArray(state.helpWantedIssueIds));
 }
 
-async function writeState({ openIssueIds, helpWantedIssueIds }) {
+async function writeState(helpWantedIssueIds) {
   await mkdir(dirname(STATE_FILE), { recursive: true });
   await writeFile(
     STATE_FILE,
     `${JSON.stringify(
       {
-        openIssueIds,
         helpWantedIssueIds,
         updatedAt: new Date().toISOString()
       },
@@ -180,66 +197,43 @@ async function writeState({ openIssueIds, helpWantedIssueIds }) {
 }
 
 async function main() {
-  console.log(`Polling public issues from ${OWNER}/${REPO}...`);
+  console.log(
+    `Polling ${OWNER}/${REPO} for open issues labelled "${HELP_WANTED_LABEL}"...`
+  );
 
-  const issues = await getOpenIssues();
-  const helpWantedIssues = issues.filter(issueHasHelpWanted);
-  const openIssueIds = issues.map((issue) => issue.id);
+  const helpWantedIssues = await getHelpWantedIssues();
   const helpWantedIssueIds = helpWantedIssues.map((issue) => issue.id);
   const previousState = await readState();
 
   console.log(
-    `Found ${issues.length} open issue(s); ${helpWantedIssues.length} labelled "${HELP_WANTED_LABEL}".`
+    `Found ${helpWantedIssues.length} open issue(s) labelled "${HELP_WANTED_LABEL}".`
   );
 
-  if (!hasCurrentStateShape(previousState)) {
-    await writeState({ openIssueIds, helpWantedIssueIds });
+  if (!hasHelpWantedState(previousState)) {
+    await writeState(helpWantedIssueIds);
     console.log(
-      "First run: saved the current Expensify issue baseline. No notifications sent."
+      "First run: saved the current Help Wanted baseline. No notifications sent."
     );
     return;
   }
 
-  const previousOpenIds = new Set(previousState.openIssueIds);
   const previousHelpWantedIds = new Set(previousState.helpWantedIssueIds);
-  const newIssues = issues.filter((issue) => !previousOpenIds.has(issue.id));
   const newlyHelpWanted = helpWantedIssues.filter(
     (issue) => !previousHelpWantedIds.has(issue.id)
   );
-  const newIssueIds = new Set(newIssues.map((issue) => issue.id));
 
   console.log(
-    `${newIssues.length} new issue(s); ${newlyHelpWanted.length} newly labelled "${HELP_WANTED_LABEL}".`
+    `${newlyHelpWanted.length} issue(s) newly labelled "${HELP_WANTED_LABEL}". Other issue notifications are disabled.`
   );
 
-  for (const issue of newIssues) {
-    const helpWanted = issueHasHelpWanted(issue);
-    await sendDiscordNotification({
-      title: helpWanted
-        ? `New Help Wanted issue: ${issue.title}`
-        : `New issue: ${issue.title}`,
-      issue,
-      footer: helpWanted
-        ? "New issue opened with the Help Wanted label"
-        : "New issue opened",
-      color: helpWanted ? 15105570 : 5763719
-    });
-    console.log(`Notified Discord about new issue #${issue.number}.`);
-  }
-
   for (const issue of newlyHelpWanted) {
-    if (newIssueIds.has(issue.id)) continue;
-
-    await sendDiscordNotification({
-      title: `Help Wanted: ${issue.title}`,
-      issue,
-      footer: "Help Wanted label assigned",
-      color: 15105570
-    });
-    console.log(`Notified Discord that Help Wanted was assigned to #${issue.number}.`);
+    await sendHighPriorityHelpWantedNotification(issue);
+    console.log(
+      `Sent high-priority Discord notification for Help Wanted issue #${issue.number}.`
+    );
   }
 
-  await writeState({ openIssueIds, helpWantedIssueIds });
+  await writeState(helpWantedIssueIds);
   console.log("Monitoring state updated successfully.");
 }
 

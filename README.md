@@ -2,10 +2,7 @@
 
 This repository cannot receive issue events from [Expensify/App](https://github.com/Expensify/App/issues), because it is not owned by that project. Instead, GitHub Actions polls the public Expensify issue list every five minutes and sends Discord notifications.
 
-Notifications are sent when:
-
-- A new issue is opened on `Expensify/App`
-- The `Help Wanted` label is assigned to an Expensify issue
+A Discord notification is sent only when an open `Expensify/App` issue is labelled `Help Wanted`. That alert is high priority. New issues without `Help Wanted`, and any other label changes, do not send notifications.
 
 ## Requirements
 
@@ -38,13 +35,13 @@ The monitor starts automatically after that push. It does not need anyone to cli
 
 ## First run behavior
 
-The first successful poll records the currently open Expensify issues and Help Wanted issues. It does not send notifications for that existing set.
+The first successful poll records the currently open Help Wanted issues. It does not send notifications for that existing set.
 
 After the baseline:
 
-- A newly opened issue sends a **New issue** notification
-- If that new issue already has `Help Wanted`, the notification is marked as Help Wanted
-- Adding `Help Wanted` to an existing open issue sends a **Help Wanted** notification
+- Adding `Help Wanted` to an issue sends a **high-priority** Discord notification
+- A newly opened issue that already has `Help Wanted` also sends that high-priority notification
+- All other issue activity stays silent
 
 Pull requests are ignored. Notifications usually arrive within about five minutes.
 
@@ -62,8 +59,8 @@ State-file commits do not start extra copies of the monitor.
 ## Testing
 
 1. Confirm **Actions** shows **Monitor Expensify Issues** in progress.
-2. Wait for a real new Expensify issue or a newly added `Help Wanted` label.
-3. Check Discord and the workflow logs.
+2. Wait until an Expensify issue is labelled `Help Wanted`.
+3. Check Discord for the high-priority Help Wanted alert.
 
 You cannot create Expensify issues for testing unless you have access to that repository. The monitor watches the public issue list.
 
