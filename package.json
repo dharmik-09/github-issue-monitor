@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Free scheduled GitHub issue monitor with Discord notifications",
+  "description": "GitHub Actions Discord notifications for new issues and Help Wanted labels",
   "scripts": {
     "monitor": "node src/monitor.js"
   },

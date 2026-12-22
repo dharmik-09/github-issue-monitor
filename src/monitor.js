@@ -1,86 +1,83 @@
-const OWNER = process.env.GITHUB_OWNER || "Expensify";
-const REPO = process.env.GITHUB_REPO || "App";
-const REQUIRED_LABEL = process.env.GITHUB_LABEL || "Help Wanted";
-const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
-const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
-const STATE_FILE = new URL("../data/seen-issues.json", import.meta.url);
+import { readFile } from "node:fs/promises";
+
+const DISCORD_WEBHOOK_URL =
+  process.env.DISCORD_WEBHOOK_URL || process.env.DISCORD_WEBHOOK;
+const HELP_WANTED_LABEL = (process.env.GITHUB_LABEL || "help wanted").trim();
+const EVENT_PATH = process.env.GITHUB_EVENT_PATH;
+const EVENT_NAME = process.env.GITHUB_EVENT_NAME || "issues";
 
 if (!DISCORD_WEBHOOK_URL) {
-  throw new Error("Missing DISCORD_WEBHOOK_URL environment variable.");
-}
-
-const headers = {
-  Accept: "application/vnd.github+json",
-  "X-GitHub-Api-Version": "2022-11-28",
-  "User-Agent": "github-issue-monitor"
-};
-
-if (GITHUB_TOKEN) {
-  headers.Authorization = `Bearer ${GITHUB_TOKEN}`;
-}
-
-async function getAllMatchingIssues() {
-  const endpoint = new URL(
-    `https://api.github.com/repos/${OWNER}/${REPO}/issues`
+  throw new Error(
+    "Missing DISCORD_WEBHOOK_URL (or DISCORD_WEBHOOK) environment variable."
   );
-  endpoint.search = new URLSearchParams({
-    state: "open",
-    labels: REQUIRED_LABEL,
-    per_page: "100",
-    sort: "updated",
-    direction: "desc"
-  }).toString();
-
-  const issues = [];
-  let nextUrl = endpoint.toString();
-
-  while (nextUrl) {
-    const response = await fetch(nextUrl, { headers });
-
-    if (!response.ok) {
-      const body = await response.text();
-      throw new Error(`GitHub API error ${response.status}: ${body}`);
-    }
-
-    const page = await response.json();
-
-    // The GitHub Issues API also returns pull requests. Exclude those.
-    issues.push(...page.filter((item) => !item.pull_request));
-
-    const linkHeader = response.headers.get("link") || "";
-    const nextMatch = linkHeader.match(/<([^>]+)>;\s*rel="next"/);
-    nextUrl = nextMatch ? nextMatch[1] : null;
-  }
-
-  return issues;
 }
 
-async function sendDiscordNotification(issue) {
-  const description = (issue.body || "No issue description provided.")
-    .replace(/\r\n/g, "\n")
-    .slice(0, 700);
+if (!EVENT_PATH) {
+  throw new Error("Missing GITHUB_EVENT_PATH. This script runs from GitHub Actions.");
+}
+
+function normalizeLabel(name) {
+  return String(name || "")
+    .trim()
+    .toLowerCase();
+}
+
+function isHelpWantedLabel(name) {
+  return normalizeLabel(name) === normalizeLabel(HELP_WANTED_LABEL);
+}
+
+function issueHasHelpWanted(issue) {
+  return (issue.labels || []).some((label) =>
+    isHelpWantedLabel(typeof label === "string" ? label : label?.name)
+  );
+}
+
+function truncate(text, max) {
+  const value = String(text || "");
+  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+function formatLabels(issue) {
+  const names = (issue.labels || [])
+    .map((label) => (typeof label === "string" ? label : label?.name))
+    .filter(Boolean);
+  return names.length ? names.join(", ") : "None";
+}
+
+async function sendDiscordNotification({ title, issue, footer, color }) {
+  const description = truncate(
+    (issue.body || "No issue description provided.").replace(/\r\n/g, "\n"),
+    700
+  );
 
   const payload = {
     username: "GitHub Issue Monitor",
     embeds: [
       {
-        title: issue.title.slice(0, 256),
+        title: truncate(title, 256),
         url: issue.html_url,
         description,
-        color: 5763719,
+        color,
         fields: [
-          { name: "Repository", value: `${OWNER}/${REPO}`, inline: true },
+          {
+            name: "Repository",
+            value: process.env.GITHUB_REPOSITORY || "Unknown",
+            inline: true
+          },
           { name: "Issue", value: `#${issue.number}`, inline: true },
-          { name: "Label", value: REQUIRED_LABEL, inline: true },
-          { name: "Author", value: issue.user?.login || "Unknown", inline: true }
+          {
+            name: "Author",
+            value: issue.user?.login || "Unknown",
+            inline: true
+          },
+          { name: "Labels", value: truncate(formatLabels(issue), 1024), inline: false }
         ],
-        footer: { text: "New issue matching your GitHub filter" },
-        timestamp: issue.created_at
+        footer: { text: footer },
+        timestamp: issue.updated_at || issue.created_at
       }
     ]
   };
 
-  // Retry Discord rate limits and transient server errors.
   for (let attempt = 1; attempt <= 4; attempt++) {
     const response = await fetch(DISCORD_WEBHOOK_URL, {
       method: "POST",
@@ -105,55 +102,70 @@ async function sendDiscordNotification(issue) {
   }
 }
 
-async function readState() {
-  try {
-    const { readFile } = await import("node:fs/promises");
-    return JSON.parse(await readFile(STATE_FILE, "utf8"));
-  } catch (error) {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  }
-}
-
-async function writeState(issueIds) {
-  const { mkdir, writeFile } = await import("node:fs/promises");
-  const { dirname } = await import("node:path");
-  const filePath = new URL(STATE_FILE).pathname;
-  await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(
-    STATE_FILE,
-    `${JSON.stringify({ activeIssueIds: issueIds, updatedAt: new Date().toISOString() }, null, 2)}\n`
-  );
+function wasLabeledAtCreation(issue) {
+  const createdAt = Date.parse(issue.created_at || "");
+  if (Number.isNaN(createdAt)) return false;
+  return Date.now() - createdAt < 15000;
 }
 
 async function main() {
-  console.log(`Checking ${OWNER}/${REPO} for open issues labelled "${REQUIRED_LABEL}"...`);
+  const event = JSON.parse(await readFile(EVENT_PATH, "utf8"));
+  const action = event.action;
+  const issue = event.issue;
 
-  const issues = await getAllMatchingIssues();
-  const currentIds = issues.map((issue) => issue.id);
-  const previousState = await readState();
-
-  if (!previousState) {
-    await writeState(currentIds);
-    console.log(
-      `First run: saved ${issues.length} existing matching issue(s) as baseline. No notifications sent.`
-    );
+  if (EVENT_NAME !== "issues" || !issue) {
+    console.log("No issue payload found. Nothing to notify.");
     return;
   }
 
-  const previousIds = new Set(previousState.activeIssueIds || []);
-  const newIssues = issues.filter((issue) => !previousIds.has(issue.id));
-
-  console.log(`Found ${issues.length} matching issue(s); ${newIssues.length} newly matching.`);
-
-  // Notify first, then persist state. If Discord fails, the next run can retry.
-  for (const issue of newIssues) {
-    await sendDiscordNotification(issue);
-    console.log(`Notified: #${issue.number} ${issue.title}`);
+  if (issue.pull_request) {
+    console.log("Skipping pull request event.");
+    return;
   }
 
-  await writeState(currentIds);
-  console.log("Monitoring state updated successfully.");
+  if (action === "opened") {
+    const helpWanted = issueHasHelpWanted(issue);
+    await sendDiscordNotification({
+      title: helpWanted
+        ? `New Help Wanted issue: ${issue.title}`
+        : `New issue: ${issue.title}`,
+      issue,
+      footer: helpWanted
+        ? "New issue opened with the Help Wanted label"
+        : "New issue opened",
+      color: helpWanted ? 15105570 : 5763719
+    });
+    console.log(`Notified Discord about new issue #${issue.number}.`);
+    return;
+  }
+
+  if (action === "labeled") {
+    const assignedLabel = event.label?.name;
+    if (!isHelpWantedLabel(assignedLabel)) {
+      console.log(`Label "${assignedLabel}" is not Help Wanted. Skipping.`);
+      return;
+    }
+
+    // GitHub also emits `labeled` when Help Wanted is applied during issue creation.
+    // The `opened` notification already covers that case.
+    if (wasLabeledAtCreation(issue)) {
+      console.log(
+        `Help Wanted was assigned while opening #${issue.number}. Opened notification already sent.`
+      );
+      return;
+    }
+
+    await sendDiscordNotification({
+      title: `Help Wanted: ${issue.title}`,
+      issue,
+      footer: "Help Wanted label assigned",
+      color: 15105570
+    });
+    console.log(`Notified Discord that Help Wanted was assigned to #${issue.number}.`);
+    return;
+  }
+
+  console.log(`Ignoring issues action "${action}".`);
 }
 
 main().catch((error) => {
