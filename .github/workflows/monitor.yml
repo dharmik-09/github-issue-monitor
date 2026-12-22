@@ -23,6 +23,13 @@ jobs:
       group: github-issue-monitor-watchdog
       cancel-in-progress: true
     steps:
+      - name: Stop if this repository is not public
+        run: |
+          if [ "${{ github.event.repository.private }}" = "true" ]; then
+            echo "This monitor only runs in a public repository so GitHub Actions stays free."
+            exit 1
+          fi
+
       - name: Restart the monitor if it is not running
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -53,6 +60,13 @@ jobs:
       group: github-issue-monitor
       cancel-in-progress: false
     steps:
+      - name: Stop if this repository is not public
+        run: |
+          if [ "${{ github.event.repository.private }}" = "true" ]; then
+            echo "This monitor only runs in a public repository so GitHub Actions stays free."
+            exit 1
+          fi
+
       - name: Check out monitoring repository
         uses: actions/checkout@v4
 

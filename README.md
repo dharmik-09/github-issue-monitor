@@ -14,6 +14,19 @@ Notifications are sent when:
 - A Discord webhook stored as a repository Actions secret
 - Workflow read and write access, so the poller can save issue state and restart itself
 
+## Cost
+
+This setup is free:
+
+- The repository is public
+- The workflow uses the standard `ubuntu-latest` runner
+- Discord webhooks are free
+- Reading public Expensify issues is free
+
+Public-repository standard runners do not use the monthly GitHub Free Actions quota. The workflow stops itself if the repository is made private, because private repositories use that monthly quota and can become paid after the included amount is used.
+
+Keep this repository public. Do not switch the workflow to larger, Windows, or macOS runners.
+
 ## Setup
 
 1. In the repository, open **Settings → Secrets and variables → Actions**.
@@ -60,3 +73,4 @@ You cannot create Expensify issues for testing unless you have access to that re
 - The Discord webhook URL is a secret. Never commit it to the repository.
 - The state file `data/seen-issues.json` is committed by the workflow. Do not edit it manually while a workflow run is in progress.
 - To stop monitoring, disable the **Monitor Expensify Issues** workflow in the Actions tab.
+- GitHub still has platform limits such as a 6-hour maximum job time. Those are not billing limits. The workflow restarts itself before that job limit.
