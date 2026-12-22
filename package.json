@@ -1,0 +1,13 @@
+{
+  "name": "github-issue-monitor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Free scheduled GitHub issue monitor with Discord notifications",
+  "scripts": {
+    "monitor": "node src/monitor.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
