@@ -1,23 +1,57 @@
 name: Monitor Expensify Issues
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "data/seen-issues.json"
   schedule:
-    # Offset from :00 so GitHub is less likely to drop the job at peak load.
-    - cron: "2,7,12,17,22,27,32,37,42,47,52,57 * * * *"
+    # Watchdog only. GitHub cron is unreliable, so this just restarts the loop if it stopped.
+    - cron: "2,17,32,47 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
-
-concurrency:
-  group: github-issue-monitor
-  cancel-in-progress: false
+  actions: write
 
 jobs:
-  monitor:
+  watchdog:
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    concurrency:
+      group: github-issue-monitor-watchdog
+      cancel-in-progress: true
+    steps:
+      - name: Restart the monitor if it is not running
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          active="$(
+            gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow monitor.yml \
+              --limit 30 \
+              --json status \
+              --jq '[.[] | select(.status == "in_progress" or .status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] | length'
+          )"
 
+          # This watchdog run is already active, so more than one means the monitor loop is alive.
+          if [ "${active:-0}" -gt 1 ]; then
+            echo "Monitor loop is already running."
+            exit 0
+          fi
+
+          echo "Monitor loop is not running. Starting it now."
+          gh workflow run monitor.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+
+  monitor:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    concurrency:
+      group: github-issue-monitor
+      cancel-in-progress: false
     steps:
       - name: Check out monitoring repository
         uses: actions/checkout@v4
@@ -27,8 +61,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Poll Expensify issues and notify Discord
-        run: npm run monitor
+      - name: Poll Expensify issues continuously
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
@@ -36,15 +69,36 @@ jobs:
           GITHUB_OWNER: Expensify
           GITHUB_REPO: App
           GITHUB_LABEL: Help Wanted
-
-      - name: Save monitoring state
         run: |
+          set -uo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/seen-issues.json
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: update monitored issue state"
-            git push
-          else
-            echo "No state changes to save."
-          fi
+
+          # Keep polling for about five hours, then hand off to the next run.
+          for cycle in $(seq 1 50); do
+            echo "=== Poll cycle ${cycle} ==="
+            git pull --rebase origin "$GITHUB_REF_NAME" || true
+
+            if npm run monitor; then
+              git add data/seen-issues.json
+              if ! git diff --cached --quiet; then
+                git commit -m "chore: update monitored issue state"
+                git push
+              else
+                echo "No state changes to save."
+              fi
+            else
+              echo "Poll failed; retrying on the next cycle."
+            fi
+
+            if [ "$cycle" -lt 50 ]; then
+              sleep 300
+            fi
+          done
+
+      - name: Start the next automation cycle
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run monitor.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"

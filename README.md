@@ -9,9 +9,10 @@ Notifications are sent when:
 
 ## Requirements
 
+- A public GitHub repository, so Actions minutes stay free
 - GitHub Actions enabled for this repository
 - A Discord webhook stored as a repository Actions secret
-- Workflow write access, so the poller can save issue state
+- Workflow read and write access, so the poller can save issue state and restart itself
 
 ## Setup
 
@@ -19,11 +20,12 @@ Notifications are sent when:
 2. Add a repository secret named `DISCORD_WEBHOOK_URL` with the Discord webhook URL. `DISCORD_WEBHOOK` is also accepted.
 3. Open **Settings → Actions → General → Workflow permissions** and allow read and write permissions.
 4. Commit and push these files to the default branch.
-5. Open **Actions → Monitor Expensify Issues** and select **Run workflow** once to create the baseline.
+
+The monitor starts automatically after that push. It does not need anyone to click **Run workflow**.
 
 ## First run behavior
 
-The first run records the currently open Expensify issues and Help Wanted issues. It does not send notifications for that existing set.
+The first successful poll records the currently open Expensify issues and Help Wanted issues. It does not send notifications for that existing set.
 
 After the baseline:
 
@@ -31,20 +33,30 @@ After the baseline:
 - If that new issue already has `Help Wanted`, the notification is marked as Help Wanted
 - Adding `Help Wanted` to an existing open issue sends a **Help Wanted** notification
 
-Pull requests are ignored. Notifications are near real time, usually within about five minutes, and can be delayed when GitHub Actions queues are busy.
+Pull requests are ignored. Notifications usually arrive within about five minutes.
+
+## How automation works
+
+GitHub's scheduled trigger is not reliable enough for this monitor. The workflow therefore keeps itself alive:
+
+- A push to `main` starts a long-running poll loop
+- The loop checks Expensify every five minutes
+- Before the GitHub job time limit, the workflow starts the next cycle itself
+- A backup watchdog also tries to restart the loop if it ever stops
+
+State-file commits do not start extra copies of the monitor.
 
 ## Testing
 
-1. Run the workflow manually once and confirm it succeeds. This first run only saves the baseline.
-2. Wait for the next scheduled run, or run it again after a new Expensify issue appears.
-3. Check Discord and the **Actions** logs.
+1. Confirm **Actions** shows **Monitor Expensify Issues** in progress.
+2. Wait for a real new Expensify issue or a newly added `Help Wanted` label.
+3. Check Discord and the workflow logs.
 
-You cannot create Expensify issues for testing unless you have access to that repository. The monitor watches the public issue list, so a real new Expensify issue or a newly added `Help Wanted` label is the live test.
-
-If new issues appear and Discord stays quiet, open **Actions** and check whether scheduled runs are happening. The first manual run only saves the baseline. After that, use **Run workflow** again if a scheduled run has not started yet.
+You cannot create Expensify issues for testing unless you have access to that repository. The monitor watches the public issue list.
 
 ## Notes
 
 - No ownership of `Expensify/App` is required. The poller uses GitHub's public API.
 - The Discord webhook URL is a secret. Never commit it to the repository.
 - The state file `data/seen-issues.json` is committed by the workflow. Do not edit it manually while a workflow run is in progress.
+- To stop monitoring, disable the **Monitor Expensify Issues** workflow in the Actions tab.
