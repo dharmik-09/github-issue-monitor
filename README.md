@@ -41,6 +41,8 @@ Pull requests are ignored. Notifications are near real time, usually within abou
 
 You cannot create Expensify issues for testing unless you have access to that repository. The monitor watches the public issue list, so a real new Expensify issue or a newly added `Help Wanted` label is the live test.
 
+If new issues appear and Discord stays quiet, open **Actions** and check whether scheduled runs are happening. The first manual run only saves the baseline. After that, use **Run workflow** again if a scheduled run has not started yet.
+
 ## Notes
 
 - No ownership of `Expensify/App` is required. The poller uses GitHub's public API.
